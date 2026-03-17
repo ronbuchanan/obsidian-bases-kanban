@@ -109,7 +109,15 @@ export class DragDropManager {
 		cardEl.setAttribute('draggable', 'true');
 		cardEl.classList.add('bases-kanban-draggable');
 
-		cardEl.addEventListener('dragstart', (e) => this.handleCardDragStart(e, cardEl, entry, columnName, cardIndex));
+		cardEl.addEventListener('dragstart', (e) => {
+			// Don't intercept clicks on interactive elements
+			const target = e.target as HTMLElement;
+			if (target.closest('a')) {
+				e.preventDefault();
+				return;
+			}
+			this.handleCardDragStart(e, cardEl, entry, columnName, cardIndex);
+		});
 		cardEl.addEventListener('dragend', (e) => this.handleDragEnd(e));
 		cardEl.addEventListener('dragover', (e) => this.handleCardDragOver(e, cardEl, columnName, cardIndex));
 		cardEl.addEventListener('drop', (e) => this.handleCardDrop(e, columnName, cardIndex));

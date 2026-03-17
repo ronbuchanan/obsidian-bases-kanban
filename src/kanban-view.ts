@@ -79,12 +79,13 @@ export class KanbanView extends BasesView {
 		// Get grouped data - this uses the Bases groupBy configuration
 		const groupedData = this.data?.groupedData ?? [];
 		
-		// Check if we have groups (meaning groupBy is configured)
+		// Check if we have groups (meaning groupBy is configured) OR a columnOrder to render empty columns
 		const hasGroupBy = groupedData.length > 1 || 
 			(groupedData.length === 1 && groupedData[0].key !== undefined && !(groupedData[0].key instanceof NullValue));
+		const hasColumnOrder = this.getColumnOrderFromConfig().length > 0;
 
-		if (!hasGroupBy && groupedData.length <= 1) {
-			// No groupBy configured - show helpful message
+		if (!hasGroupBy && groupedData.length <= 1 && !hasColumnOrder) {
+			// No groupBy configured and no columnOrder - show helpful message
 			this.containerEl.createEl('p', {
 				text: 'Set "Group by" in the sort menu to organize cards into columns.',
 				cls: 'bases-kanban-placeholder'
@@ -95,8 +96,8 @@ export class KanbanView extends BasesView {
 		// Detect the groupBy property from the data (uses Bases groupBy configuration)
 		this.groupByProperty = this.detectGroupByProperty(groupedData);
 
-		// Sort groups by saved column order
-		const sortedGroups = this.sortGroupsByColumnOrder(groupedData);
+		// Sort groups by saved column order and inject empty columns
+		const sortedGroups = this.addEmptyColumns(this.sortGroupsByColumnOrder(groupedData));
 		this.currentGroups = sortedGroups;
 
 		// Render the kanban board
@@ -222,27 +223,50 @@ export class KanbanView extends BasesView {
 		
 		const link = titleEl.createEl('a', { 
 			text: entry.file.basename,
-			cls: 'internal-link'
+			cls: 'internal-link',
+			attr: { draggable: 'false' }
 		});
 		link.addEventListener('click', (evt) => {
 			evt.preventDefault();
+			evt.stopPropagation();
 			void this.app.workspace.openLinkText(filePath, '', evt.ctrlKey || evt.metaKey);
 		});
 
-		// Render visible properties from the Properties panel
+		// Async: load description from note body with clickable wikilinks
+		const descEl = cardEl.createDiv({ cls: 'bases-kanban-card-description' });
+		void this.app.vault.cachedRead(entry.file).then(content => {
+			const description = this.extractDescription(content);
+			if (description) {
+				this.renderDescriptionWithLinks(descEl, description, entry.file.path);
+			} else {
+				descEl.remove();
+			}
+		});
+
+		// Properties as bullet list — exclude status and file.name
 		const visibleProperties = this.data?.properties ?? [];
-		
-		// Filter out file.name since we already show the title
-		const propertiesToShow = visibleProperties.filter(prop => prop !== 'file.name');
-		
+		const propertiesToShow = visibleProperties.filter(prop =>
+			prop !== 'file.name' &&
+			prop !== ('note.status' as typeof prop) &&
+			!prop.endsWith('.status')
+		);
+
 		if (propertiesToShow.length > 0) {
-			const propsEl = cardEl.createDiv({ cls: 'bases-kanban-card-properties' });
-			
+			const propsEl = cardEl.createEl('ul', { cls: 'bases-kanban-card-properties' });
+
 			for (const propId of propertiesToShow) {
 				const value = entry.getValue(propId);
 				if (value === null || value instanceof NullValue) continue;
-				
-				this.renderPropertyRow(propsEl, propId, value);
+
+				const liEl = propsEl.createEl('li', { cls: 'bases-kanban-property-row' });
+				const iconEl = liEl.createSpan({ cls: 'bases-kanban-property-icon' });
+				setIcon(iconEl, this.getIconForValue(value, propId));
+				const label = propId.startsWith('note.') ? propId.slice(5)
+					: propId.startsWith('file.') ? propId.slice(5)
+					: propId.startsWith('formula.') ? propId.slice(8)
+					: propId;
+				liEl.createSpan({ cls: 'bases-kanban-property-label', text: `${label}: ` });
+				liEl.createSpan({ cls: 'bases-kanban-property-value', text: this.formatValue(value) });
 			}
 		}
 
@@ -303,6 +327,41 @@ export class KanbanView extends BasesView {
 		
 		// Default
 		return 'text';
+	}
+
+	private renderDescriptionWithLinks(container: HTMLElement, text: string, sourcePath: string): void {
+		const wikiLinkRegex = /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g;
+		let lastIndex = 0;
+		let match;
+
+		while ((match = wikiLinkRegex.exec(text)) !== null) {
+			if (match.index > lastIndex) {
+				container.appendText(text.slice(lastIndex, match.index));
+			}
+			const target = match[1];
+			const alias = match[2] || target.split('/').pop()?.replace(/\.md$/, '') || target;
+			const link = container.createEl('a', {
+				text: alias,
+				cls: 'internal-link',
+				attr: { draggable: 'false' }
+			});
+			link.addEventListener('click', (evt) => {
+				evt.preventDefault();
+				evt.stopPropagation();
+				void this.app.workspace.openLinkText(target, sourcePath, evt.ctrlKey || evt.metaKey);
+			});
+			lastIndex = match.index + match[0].length;
+		}
+		if (lastIndex < text.length) {
+			container.appendText(text.slice(lastIndex));
+		}
+	}
+
+	private extractDescription(content: string): string {
+		// Strip YAML frontmatter and return the body text
+		const match = content.match(/^---\n[\s\S]*?\n---\n([\s\S]*)/);
+		const body = match ? match[1].trim() : content.trim();
+		return body.substring(0, 300);
 	}
 
 	private formatValue(value: Value): string {
@@ -602,6 +661,39 @@ export class KanbanView extends BasesView {
 			return configValue.filter((v): v is string => typeof v === 'string');
 		}
 		return [];
+	}
+
+	/**
+	 * Inject empty groups for any columnOrder entries that have no data
+	 */
+	private addEmptyColumns(sortedGroups: BasesEntryGroup[]): BasesEntryGroup[] {
+		const columnOrder = this.getColumnOrderFromConfig();
+		if (columnOrder.length === 0) return sortedGroups;
+
+		const groupsByName = new Map(sortedGroups.map(g => [this.getColumnName(g.key), g]));
+		const result: BasesEntryGroup[] = [];
+
+		for (const colName of columnOrder) {
+			if (groupsByName.has(colName)) {
+				result.push(groupsByName.get(colName)!);
+			} else {
+				result.push({
+					key: new StringValue(colName),
+					entries: [],
+					hasKey: () => true,
+				} as BasesEntryGroup);
+			}
+		}
+
+		// Append any groups not in columnOrder
+		for (const group of sortedGroups) {
+			const name = this.getColumnName(group.key);
+			if (!columnOrder.includes(name)) {
+				result.push(group);
+			}
+		}
+
+		return result;
 	}
 
 	/**
